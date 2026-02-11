@@ -3,6 +3,18 @@
 
 #include "fluids_common.cuh"
 
+// Number of parallel sample lanes for VPL gather.
+// Each evaluation point is processed by NUM_SAMPLE_LANES threads in the Y dimension.
+#define NUM_SAMPLE_LANES 8
+
+// Atomic add for owl vector types (CUDA only provides scalar atomicAdd).
+template <int Dim>
+inline __device__ void atomicAddVec(owl::vec_t<float, Dim> *addr, const owl::vec_t<float, Dim> &val) {
+    atomicAdd(&(addr->x), val.x);
+    atomicAdd(&(addr->y), val.y);
+    if constexpr (Dim == 3) atomicAdd(&(addr->z), val.z);
+}
+
 template <int Dim> struct ProjectionVPLRecord {
     owl::vec_t<float, Dim> position;
     float value;

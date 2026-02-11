@@ -362,14 +362,21 @@ __device__ void project_vpl_construct(
     }
 }
 
+// Compute the direct terms of the VPL gather with lane-strided parallelism.
+// All lanes call this. Loops I (volume) and J (pseudo-boundary) are lane-strided.
+// Lane 0 additionally computes velocity_source_term and original_vel (cheap, not worth splitting).
+// Returns: for lane 0  → original_vel + velocity_source contribution + lane 0's share of I and J
+//          for lane >0 → lane's share of I and J only
+// The caller sums across all lanes via atomicAdd.
 template <int Dim>
-__device__ owl::vec_t<float, Dim> project_vpl_gather(
+__device__ owl::vec_t<float, Dim> project_vpl_gather_direct(
     const owl::vec_t<float, Dim> &original_position, utils::randState_t &rand_state,
     const float *grid_winding_number_buf, const owl::vec_t<float, Dim> *grid_velocity_buf,
     const owl::vec_t<float, Dim> *grid_advection_velocity_buf, const owl::vec_t<float, Dim> &solid_velocity,
     const owl::vec_t<float, Dim + 1> *velocity_source_buf, const int velocity_source_count,
-    const ProjectionVPLRecord<Dim> *vpl_data_buf, const float dt, const OptixTraversableHandle acc_structure,
-    const Mesh &mesh, const Mesh &pseudo_boundary_mesh, const DeviceConfig<Dim> &config
+    const float dt, const OptixTraversableHandle acc_structure,
+    const Mesh &mesh, const Mesh &pseudo_boundary_mesh, const DeviceConfig<Dim> &config,
+    const int lane_id, const int num_lanes
 ) {
     const owl::vec_t<float, Dim> half_domain_size = config.domain_size / 2.f;
 
@@ -404,31 +411,6 @@ __device__ owl::vec_t<float, Dim> project_vpl_gather(
             return (abs(y.x) <= half_domain_size.x && abs(y.y) <= half_domain_size.y && abs(y.z) <= half_domain_size.z);
     };
 
-    const auto estimate_volume_term = [&](const owl::vec_t<float, Dim> &x,
-                                          const owl::vec_t<float, Dim> &x_vel) -> owl::vec_t<float, Dim> {
-        float sampling_radius = max_domain_corner_distance(x, config.domain_size);
-        utils::KahanSum<owl::vec_t<float, Dim>> sum;
-        for (int v = 0; v < config.num_volume_samples_direct; v++) {
-            auto [r_vec, inv_pdf] = strongly_singular_ball_sample<Dim>(sampling_radius, rand_state);
-            const float divisor = Dim == 3 ? owl::length2(r_vec) * owl::length(r_vec) : owl::length2(r_vec);
-            owl::vec_t<float, Dim> r_hat = owl::normalize(r_vec);
-
-            if (config.enable_antithetic_sampling) v += 1; // count the second sample.
-            for (int i = 0; i < (int)config.enable_antithetic_sampling + 1; i++) {
-                if (i == 1) {
-                    r_vec = -r_vec;
-                    r_hat = -r_hat;
-                }
-
-                const owl::vec_t<float, Dim> y = x + r_vec;
-                const float multiplier = is_point_outside_solid(y) * is_point_inside_simulation_box(y);
-                const owl::vec_t<float, Dim> vel_diff = get_velocity(y) - x_vel;
-                sum += multiplier * inv_pdf / divisor * (Dim * dot(r_hat, vel_diff) * r_hat - vel_diff);
-            }
-        }
-        return sum.sum / (config.num_volume_samples_direct * (2 * (Dim - 1) * M_PIf32));
-    };
-
     const auto dGdx = [&](const owl::vec_t<float, Dim> &r_vec) -> owl::vec_t<float, Dim> {
         float divisor = Dim == 2 ? owl::length(r_vec) : owl::length2(r_vec);
         divisor = max(divisor, config.dGdx_regularization);
@@ -436,20 +418,104 @@ __device__ owl::vec_t<float, Dim> project_vpl_gather(
         return owl::isfinite(result) ? result : utils::zero<owl::vec_t<float, Dim>>();
     };
 
-    const auto estimate_pseudo_boundary_term = [&](const owl::vec_t<float, Dim> &x,
-                                                   const owl::vec_t<float, Dim> &x_vel) -> owl::vec_t<float, Dim> {
-        if (config.domain_type == DomainType::BoundedDomain) return utils::zero<owl::vec_t<float, Dim>>();
+    owl::vec_t<float, Dim> original_vel = get_velocity(original_position);
+
+    // Loop I: volume term — lane-strided over num_volume_samples_direct
+    owl::vec_t<float, Dim> volume_partial = utils::zero<owl::vec_t<float, Dim>>();
+    {
+        float sampling_radius = max_domain_corner_distance(original_position, config.domain_size);
         utils::KahanSum<owl::vec_t<float, Dim>> sum;
-        for (int s = 0; s < config.num_pseudo_boundary_samples_direct; s++) {
+        // Each lane processes samples [lane_id, lane_id+num_lanes, lane_id+2*num_lanes, ...]
+        int step = config.enable_antithetic_sampling ? num_lanes * 2 : num_lanes;
+        int start = config.enable_antithetic_sampling ? lane_id * 2 : lane_id;
+        for (int v = start; v < config.num_volume_samples_direct; v += step) {
+            auto [r_vec, inv_pdf] = strongly_singular_ball_sample<Dim>(sampling_radius, rand_state);
+            const float divisor = Dim == 3 ? owl::length2(r_vec) * owl::length(r_vec) : owl::length2(r_vec);
+            owl::vec_t<float, Dim> r_hat = owl::normalize(r_vec);
+
+            for (int i = 0; i < (int)config.enable_antithetic_sampling + 1; i++) {
+                if (i == 1) {
+                    r_vec = -r_vec;
+                    r_hat = -r_hat;
+                }
+                const owl::vec_t<float, Dim> y = original_position + r_vec;
+                const float multiplier = is_point_outside_solid(y) * is_point_inside_simulation_box(y);
+                const owl::vec_t<float, Dim> vel_diff = get_velocity(y) - original_vel;
+                sum += multiplier * inv_pdf / divisor * (Dim * dot(r_hat, vel_diff) * r_hat - vel_diff);
+            }
+        }
+        volume_partial = sum.sum / (config.num_volume_samples_direct * (2 * (Dim - 1) * M_PIf32));
+    }
+
+    // Loop J: pseudo-boundary term — lane-strided over num_pseudo_boundary_samples_direct
+    owl::vec_t<float, Dim> pseudo_partial = utils::zero<owl::vec_t<float, Dim>>();
+    if (config.domain_type != DomainType::BoundedDomain) {
+        utils::KahanSum<owl::vec_t<float, Dim>> sum;
+        for (int s = lane_id; s < config.num_pseudo_boundary_samples_direct; s += num_lanes) {
             auto [point, inv_pdf] = cdf_boundary_sample<Dim>(pseudo_boundary_mesh, rand_state);
             inv_pdf *= is_point_outside_solid(point.position);
-            sum += dGdx(point.position - x) *
+            sum += dGdx(point.position - original_position) *
                    (inv_pdf * dot(owl::cast_dim<Dim>(owl::xfmNormal(
                                       pseudo_boundary_mesh.transform, pseudo_boundary_mesh.normal_buf[point.prim_id]
                                   )),
-                                  get_velocity(point.position) - x_vel));
+                                  get_velocity(point.position) - original_vel));
         }
-        return sum.sum / (float)config.num_pseudo_boundary_samples_direct;
+        pseudo_partial = sum.sum / (float)config.num_pseudo_boundary_samples_direct;
+    }
+
+    // Build the result. Lane 0 also adds original_vel and velocity_source_term.
+    owl::vec_t<float, Dim> result = -(volume_partial + pseudo_partial);
+
+    if (lane_id == 0) {
+        // velocity_source_term: typically very few iterations, not worth splitting.
+        utils::KahanSum<owl::vec_t<float, Dim>> src_sum;
+        for (int s = 0; s < velocity_source_count; s++) {
+            const owl::vec_t<float, Dim> source_position = owl::cast_dim<Dim>(velocity_source_buf[s]);
+            src_sum += velocity_source_buf[s][Dim] * dGdx(original_position - source_position);
+        }
+        result -= src_sum.sum;
+        result += original_vel;
+    }
+
+    return result;
+}
+
+// Compute the lane-strided boundary contributions of the VPL gather.
+// All lanes call this; each lane processes a 1/num_lanes slice of boundary_term + vpl_data loops.
+// Returns a partial sum (NOT divided by num_path_samples yet — caller must divide).
+template <int Dim>
+__device__ owl::vec_t<float, Dim> project_vpl_gather_lane(
+    const owl::vec_t<float, Dim> &original_position, utils::randState_t &rand_state,
+    const float *grid_winding_number_buf, const owl::vec_t<float, Dim> *grid_velocity_buf,
+    const owl::vec_t<float, Dim> *grid_advection_velocity_buf,
+    const owl::vec_t<float, Dim + 1> *velocity_source_buf, const int velocity_source_count,
+    const ProjectionVPLRecord<Dim> *vpl_data_buf, const float dt, const OptixTraversableHandle acc_structure,
+    const Mesh &mesh, const Mesh &pseudo_boundary_mesh, const DeviceConfig<Dim> &config,
+    const int lane_id, const int num_lanes
+) {
+    const owl::vec_t<float, Dim> half_domain_size = config.domain_size / 2.f;
+
+    const auto get_velocity = [&](const owl::vec_t<float, Dim> &x) -> owl::vec_t<float, Dim> {
+        if (grid_advection_velocity_buf)
+            return get_advected_value(x, grid_advection_velocity_buf, grid_velocity_buf, dt, config);
+        else {
+            owl::vec_t<float, Dim> idx = utils::domain_point_to_idx(x, config.grid_res, config.domain_size);
+            return utils::sample_buffer_linear(idx, grid_velocity_buf, config.grid_res, utils::WrapMode::ClampToEdge);
+        }
+    };
+
+    const auto is_point_inside_simulation_box = [&](const owl::vec_t<float, Dim> &y) -> float {
+        if constexpr (Dim == 2)
+            return (abs(y.x) <= half_domain_size.x && abs(y.y) <= half_domain_size.y);
+        else
+            return (abs(y.x) <= half_domain_size.x && abs(y.y) <= half_domain_size.y && abs(y.z) <= half_domain_size.z);
+    };
+
+    const auto dGdx = [&](const owl::vec_t<float, Dim> &r_vec) -> owl::vec_t<float, Dim> {
+        float divisor = Dim == 2 ? owl::length(r_vec) : owl::length2(r_vec);
+        divisor = max(divisor, config.dGdx_regularization);
+        owl::vec_t<float, Dim> result = owl::normalize(r_vec) / (divisor * (2 * (Dim - 1) * M_PIf32));
+        return owl::isfinite(result) ? result : utils::zero<owl::vec_t<float, Dim>>();
     };
 
     const auto estimate_boundary_term = [&](const owl::vec_t<float, Dim> &x,
@@ -462,36 +528,22 @@ __device__ owl::vec_t<float, Dim> project_vpl_gather(
         return inv_pdf * dot(normal, x_vel) * dGdx(point.position - x);
     };
 
-    const auto estimate_velocity_source_term = [&](const owl::vec_t<float, Dim> &x) -> owl::vec_t<float, Dim> {
-        utils::KahanSum<owl::vec_t<float, Dim>> sum;
-        for (int s = 0; s < velocity_source_count; s++) {
-            const owl::vec_t<float, Dim> source_position = owl::cast_dim<Dim>(velocity_source_buf[s]);
-            sum += velocity_source_buf[s][Dim] * dGdx(x - source_position);
-        }
-        return sum.sum;
-    };
-
     owl::vec_t<float, Dim> original_vel = get_velocity(original_position);
-
-    owl::vec_t<float, Dim> pressure_grad_total =
-        -(estimate_volume_term(original_position, original_vel) +
-          estimate_pseudo_boundary_term(original_position, original_vel) +
-          estimate_velocity_source_term(original_position));
 
     utils::KahanSum<owl::vec_t<float, Dim>> pressure_grad_sum;
 
     if (mesh.num_primitives > 0) {
-        for (int s = 0; s < config.num_path_samples; s++)
+        // Loop L: boundary term sampling — lane-strided
+        for (int s = lane_id; s < config.num_path_samples; s += num_lanes)
             pressure_grad_sum += estimate_boundary_term(original_position, original_vel);
 
+        // Loop M: vpl_data traversal — lane-strided (deterministic, no rand_state needed)
         int data_count = config.num_path_samples * (config.path_length + 1);
-        for (int s = 0; s < data_count; s++)
+        for (int s = lane_id; s < data_count; s += num_lanes)
             pressure_grad_sum += vpl_data_buf[s].value * dGdx(vpl_data_buf[s].position - original_position);
-
-        pressure_grad_total += pressure_grad_sum.sum / (float)config.num_path_samples;
     }
 
-    return original_vel - pressure_grad_total;
+    return pressure_grad_sum.sum;
 }
 
 OPTIX_RAYGEN_PROGRAM(velocityProject2DRayGen)() {
@@ -583,32 +635,67 @@ OPTIX_RAYGEN_PROGRAM(velocityProjectVPLConstruct2DRayGen)() {
 OPTIX_RAYGEN_PROGRAM(velocityProjectVPLGather2DRayGen)() {
     const ProjectionRayGenData<2> &self = owl::getProgramData<ProjectionRayGenData<2>>();
     const owl::vec3i idx_3d = optixGetLaunchIndex();
+    const owl::vec3i dim_3d = optixGetLaunchDimensions();
 
-    // round robin scheduling with 32 x indices per chunk.
+    // Y dimension is the sample lane; X * Z maps to evaluation points.
+    const int eval_idx = idx_3d.z * dim_3d.x + idx_3d.x;
+    const int lane_id  = idx_3d.y;
+    const int num_lanes = dim_3d.y;
+
+    // round robin scheduling with 32 x indices per chunk (unchanged).
     const int responsible_device = (idx_3d.x >> 5) % self.device_count;
     if (self.device_index != responsible_device) return;
 
-    const owl::vec3i dim_3d = optixGetLaunchDimensions();
-    const int idx = utils::flatten(idx_3d, dim_3d);
-    if (idx >= self.num_evaluation_points) return;
+    if (eval_idx >= self.num_evaluation_points) return;
 
-    const owl::vec2f position = self.evaluation_point_buf[idx];
-    utils::randState_t rand_state = self.random_state_buf[idx];
+    const owl::vec2f position = self.evaluation_point_buf[eval_idx];
+    float blend_weight = self.config.domain_type == DomainType::BoundedDomain ? self.winding_number_buf[eval_idx]
+                                                                              : 1.f + self.winding_number_buf[eval_idx];
 
-    owl::vec2f new_velocity = self.solid_velocity;
-    float blend_weight = self.config.domain_type == DomainType::BoundedDomain ? self.winding_number_buf[idx]
-                                                                              : 1.f + self.winding_number_buf[idx];
-    if (blend_weight > 0.0f)
-        new_velocity = (1.f - blend_weight) * new_velocity +
-                       blend_weight * project_vpl_gather(
-                                          position, rand_state, self.grid_winding_number_buf, self.grid_velocity_buf,
-                                          self.grid_advection_velocity_buf, self.solid_velocity,
-                                          self.velocity_source_buf, self.velocity_source_count, self.vpl_data_buf,
-                                          self.dt, self.acc_structure, self.mesh, self.pseudo_boundary_mesh, self.config
-                                      );
+    // Each lane uses its own random state from the expanded buffer.
+    const int lane_rand_idx = eval_idx * num_lanes + lane_id;
+    utils::randState_t lane_rand_state = self.random_state_buf[self.num_evaluation_points + lane_rand_idx];
 
-    self.new_velocity_buf[idx] = new_velocity;
-    self.random_state_buf[idx] = rand_state;
+    if (blend_weight > 0.0f) {
+        // All lanes: compute lane-strided direct terms (volume I, pseudo-boundary J).
+        // Lane 0 also adds original_vel, velocity_source, and solid_velocity blend.
+        owl::vec2f direct_partial = project_vpl_gather_direct(
+            position, lane_rand_state, self.grid_winding_number_buf, self.grid_velocity_buf,
+            self.grid_advection_velocity_buf, self.solid_velocity,
+            self.velocity_source_buf, self.velocity_source_count, self.dt,
+            self.acc_structure, self.mesh, self.pseudo_boundary_mesh, self.config,
+            lane_id, num_lanes
+        );
+
+        // Lane 0: also adds (1-w)*solid; other lanes only contribute their share of I+J.
+        if (lane_id == 0) {
+            owl::vec2f base_blended = (1.f - blend_weight) * self.solid_velocity + blend_weight * direct_partial;
+            atomicAddVec<2>(&self.new_velocity_buf[eval_idx], base_blended);
+        } else {
+            atomicAddVec<2>(&self.new_velocity_buf[eval_idx], blend_weight * direct_partial);
+        }
+
+        // All lanes: compute lane-strided boundary + vpl_data partial sums.
+        owl::vec2f lane_partial = project_vpl_gather_lane(
+            position, lane_rand_state, self.grid_winding_number_buf, self.grid_velocity_buf,
+            self.grid_advection_velocity_buf,
+            self.velocity_source_buf, self.velocity_source_count, self.vpl_data_buf,
+            self.dt, self.acc_structure, self.mesh, self.pseudo_boundary_mesh, self.config,
+            lane_id, num_lanes
+        );
+
+        // Atomic-add the partial sum (scaled by blend_weight / num_path_samples).
+        if (self.config.num_path_samples > 0) {
+            owl::vec2f contribution = blend_weight * lane_partial / (float)self.config.num_path_samples;
+            atomicAddVec<2>(&self.new_velocity_buf[eval_idx], contribution);
+        }
+    } else {
+        // Outside domain: only lane 0 writes solid_velocity (buffer was pre-zeroed).
+        if (lane_id == 0)
+            atomicAddVec<2>(&self.new_velocity_buf[eval_idx], self.solid_velocity);
+    }
+
+    self.random_state_buf[self.num_evaluation_points + lane_rand_idx] = lane_rand_state;
 }
 
 OPTIX_RAYGEN_PROGRAM(velocityProjectVPLConstruct3DRayGen)() {
@@ -637,30 +724,65 @@ OPTIX_RAYGEN_PROGRAM(velocityProjectVPLConstruct3DRayGen)() {
 OPTIX_RAYGEN_PROGRAM(velocityProjectVPLGather3DRayGen)() {
     const ProjectionRayGenData<3> &self = owl::getProgramData<ProjectionRayGenData<3>>();
     const owl::vec3i idx_3d = optixGetLaunchIndex();
+    const owl::vec3i dim_3d = optixGetLaunchDimensions();
 
-    // round robin scheduling with 32 x indices per chunk.
+    // Y dimension is the sample lane; X * Z maps to evaluation points.
+    const int eval_idx = idx_3d.z * dim_3d.x + idx_3d.x;
+    const int lane_id  = idx_3d.y;
+    const int num_lanes = dim_3d.y;
+
+    // round robin scheduling with 32 x indices per chunk (unchanged).
     const int responsible_device = (idx_3d.x >> 5) % self.device_count;
     if (self.device_index != responsible_device) return;
 
-    const owl::vec3i dim_3d = optixGetLaunchDimensions();
-    const int idx = utils::flatten(idx_3d, dim_3d);
-    if (idx >= self.num_evaluation_points) return;
+    if (eval_idx >= self.num_evaluation_points) return;
 
-    const owl::vec3f position = self.evaluation_point_buf[idx];
-    utils::randState_t rand_state = self.random_state_buf[idx];
+    const owl::vec3f position = self.evaluation_point_buf[eval_idx];
+    float blend_weight = self.config.domain_type == DomainType::BoundedDomain ? self.winding_number_buf[eval_idx]
+                                                                              : 1.f + self.winding_number_buf[eval_idx];
 
-    owl::vec3f new_velocity = self.solid_velocity;
-    float blend_weight = self.config.domain_type == DomainType::BoundedDomain ? self.winding_number_buf[idx]
-                                                                              : 1.f + self.winding_number_buf[idx];
-    if (blend_weight > 0.0f)
-        new_velocity = (1.f - blend_weight) * new_velocity +
-                       blend_weight * project_vpl_gather(
-                                          position, rand_state, self.grid_winding_number_buf, self.grid_velocity_buf,
-                                          self.grid_advection_velocity_buf, self.solid_velocity,
-                                          self.velocity_source_buf, self.velocity_source_count, self.vpl_data_buf,
-                                          self.dt, self.acc_structure, self.mesh, self.pseudo_boundary_mesh, self.config
-                                      );
+    // Each lane uses its own random state from the expanded buffer.
+    const int lane_rand_idx = eval_idx * num_lanes + lane_id;
+    utils::randState_t lane_rand_state = self.random_state_buf[self.num_evaluation_points + lane_rand_idx];
 
-    self.new_velocity_buf[idx] = new_velocity;
-    self.random_state_buf[idx] = rand_state;
+    if (blend_weight > 0.0f) {
+        // All lanes: compute lane-strided direct terms (volume I, pseudo-boundary J).
+        // Lane 0 also adds original_vel, velocity_source, and solid_velocity blend.
+        owl::vec3f direct_partial = project_vpl_gather_direct(
+            position, lane_rand_state, self.grid_winding_number_buf, self.grid_velocity_buf,
+            self.grid_advection_velocity_buf, self.solid_velocity,
+            self.velocity_source_buf, self.velocity_source_count, self.dt,
+            self.acc_structure, self.mesh, self.pseudo_boundary_mesh, self.config,
+            lane_id, num_lanes
+        );
+
+        // Lane 0: also adds (1-w)*solid; other lanes only contribute their share of I+J.
+        if (lane_id == 0) {
+            owl::vec3f base_blended = (1.f - blend_weight) * self.solid_velocity + blend_weight * direct_partial;
+            atomicAddVec<3>(&self.new_velocity_buf[eval_idx], base_blended);
+        } else {
+            atomicAddVec<3>(&self.new_velocity_buf[eval_idx], blend_weight * direct_partial);
+        }
+
+        // All lanes: compute lane-strided boundary + vpl_data partial sums.
+        owl::vec3f lane_partial = project_vpl_gather_lane(
+            position, lane_rand_state, self.grid_winding_number_buf, self.grid_velocity_buf,
+            self.grid_advection_velocity_buf,
+            self.velocity_source_buf, self.velocity_source_count, self.vpl_data_buf,
+            self.dt, self.acc_structure, self.mesh, self.pseudo_boundary_mesh, self.config,
+            lane_id, num_lanes
+        );
+
+        // Atomic-add the partial sum (scaled by blend_weight / num_path_samples).
+        if (self.config.num_path_samples > 0) {
+            owl::vec3f contribution = blend_weight * lane_partial / (float)self.config.num_path_samples;
+            atomicAddVec<3>(&self.new_velocity_buf[eval_idx], contribution);
+        }
+    } else {
+        // Outside domain: only lane 0 writes solid_velocity (buffer was pre-zeroed).
+        if (lane_id == 0)
+            atomicAddVec<3>(&self.new_velocity_buf[eval_idx], self.solid_velocity);
+    }
+
+    self.random_state_buf[self.num_evaluation_points + lane_rand_idx] = lane_rand_state;
 }

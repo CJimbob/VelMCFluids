@@ -946,10 +946,18 @@ void Scene<Dim>::project_vpl_gather(
     }
 
     new_velocity.resize(evaluation_point.size());
-    if (random_state.size() != evaluation_point.size()) {
-        random_state.resize(evaluation_point.size());
+
+    // The random_state buffer now holds:
+    //   [0 .. eval_size-1]                                     : per-eval-point states (for lane 0 / direct terms)
+    //   [eval_size .. eval_size + eval_size*NUM_SAMPLE_LANES-1] : per-lane states (for lane-strided loops)
+    const size_t total_rand_states = evaluation_point.size() + evaluation_point.size() * NUM_SAMPLE_LANES;
+    if (random_state.size() != total_rand_states) {
+        random_state.resize(total_rand_states);
         utils::random_states_init(random_state);
     }
+
+    // Zero out new_velocity before launch — all lanes atomicAdd into it.
+    thrust::fill(new_velocity.begin(), new_velocity.end(), utils::zero<owl::vec_t<float, Dim>>());
 
     owlRayGenSet1f(projection_vpl_gather_ray_gen, "dt", dt);
     owlRayGenSetRaw(projection_vpl_gather_ray_gen, "mesh.transform", &transform);
@@ -983,8 +991,11 @@ void Scene<Dim>::project_vpl_gather(
     OWLParams lp = owlParamsCreate(context, 0, nullptr, -1);
     owlBuildSBT(context);
 
-    // Launching more than necessary is fine as the kernel will terminate early for extra threads.
-    owlLaunch3D(projection_vpl_gather_ray_gen, 1024, 1024, (evaluation_point.size() + 1024 * 1024) / (1024 * 1024), lp);
+    // Launch with Y = NUM_SAMPLE_LANES.
+    // X * Z covers evaluation points; Y covers sample lanes per eval point.
+    const int x_dim = 1024;
+    const int z_dim = (int)((evaluation_point.size() + x_dim - 1) / x_dim);
+    owlLaunch3D(projection_vpl_gather_ray_gen, x_dim, NUM_SAMPLE_LANES, z_dim, lp);
 
     VELMCFLUIDS_TIME_END
 }
